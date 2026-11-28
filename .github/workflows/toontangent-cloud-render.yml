@@ -1,0 +1,360 @@
+name: ToonTangent — 5-second cloud motion test
+
+on:
+  workflow_dispatch:
+    inputs:
+      quality:
+        description: Render size (draft is the quick technical test)
+        required: true
+        type: choice
+        default: draft
+        options:
+          - draft
+          - standard
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install free Blender and FFmpeg in the cloud
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg libgl1-mesa-dri
+          blender --version | head -n 2
+
+      - name: Download CC-BY rigged sample actor (temporary, not Max)
+        shell: bash
+        run: |
+          mkdir -p assets frames output
+          curl --fail --location --retry 3 --max-time 120 \
+            'https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/CesiumMan/glTF-Binary/CesiumMan.glb' \
+            --output assets/CesiumMan.glb
+          test "$(stat -c%s assets/CesiumMan.glb)" -gt 100000
+
+      - name: Write animation source
+        shell: bash
+        run: |
+          cat > scene.py <<'PYTHON_SCENE'
+          """ToonTangent cloud-renderer smoke test (not a production Max rig).
+          
+          Requires Blender and assets/CesiumMan.glb (CC BY 4.0 w/ trademark limitations).
+          Five seconds of actual skeletal motion, animated wave geometry, rotating machinery,
+          sliding lift doors and an animated 3D camera. Intended to test the cloud pipeline.
+          """
+          import bpy
+          import math
+          import os
+          from mathutils import Vector
+          from bpy.app.handlers import persistent
+          
+          ROOT = os.getcwd()
+          QUALITY = os.environ.get('TT_QUALITY', 'draft')
+          if QUALITY not in ('draft', 'standard'):
+              raise RuntimeError('Unknown quality setting: ' + QUALITY)
+          FPS = 24 if QUALITY == 'draft' else 30
+          W, H = (288, 512) if QUALITY == 'draft' else (540, 960)
+          FRAMES = 5 * FPS
+          
+          bpy.ops.object.select_all(action='SELECT')
+          bpy.ops.object.delete(use_global=False)
+          scene = bpy.context.scene
+          scene.render.engine = 'CYCLES'
+          scene.cycles.samples = 8 if QUALITY == 'draft' else 16
+          scene.cycles.use_denoising = True
+          scene.render.threads_mode = 'FIXED'
+          scene.render.threads = 4
+          scene.render.resolution_x, scene.render.resolution_y = W, H
+          scene.render.resolution_percentage = 100
+          scene.render.fps = FPS
+          scene.frame_start = 1
+          scene.frame_end = FRAMES
+          scene.render.image_settings.file_format = 'PNG'
+          scene.render.filepath = os.path.join(ROOT, 'frames', 'frame_')
+          scene.world.color = (0.02, 0.025, 0.035)
+          scene.view_settings.view_transform = 'Standard'
+          scene.view_settings.look = 'Medium High Contrast'
+          
+          
+          def material(name, rgb, metal=0, rough=0.42, alpha=1):
+              mat = bpy.data.materials.new(name)
+              mat.diffuse_color = (*rgb, alpha)
+              mat.use_nodes = True
+              bsdf = mat.node_tree.nodes.get('Principled BSDF')
+              bsdf.inputs['Base Color'].default_value = (*rgb, 1)
+              bsdf.inputs['Metallic'].default_value = metal
+              bsdf.inputs['Roughness'].default_value = rough
+              if alpha < 1:
+                  bsdf.inputs['Alpha'].default_value = alpha
+              return mat
+          
+          
+          def emission(name, rgb, strength):
+              mat = material(name, rgb, rough=0.2)
+              b = mat.node_tree.nodes.get('Principled BSDF')
+              b.inputs['Emission Color'].default_value = (*rgb, 1)
+              b.inputs['Emission Strength'].default_value = strength
+              return mat
+          
+          stone = material('wet_blue_stone', (0.09, 0.18, 0.22), rough=0.29)
+          stone_dark = material('stone_trim', (0.05, 0.09, 0.14), rough=0.55)
+          bronze = material('aged_bronze', (0.52, 0.32, 0.12), metal=0.78, rough=0.28)
+          water_mat = material('moving_water', (0.02, 0.29, 0.46), metal=0.16, rough=0.12)
+          foam_mat = emission('foam_crest', (0.28, 0.88, 0.96), 0.8)
+          gold_light = emission('lift_lamps', (1, 0.54, 0.1), 3)
+          cyan_light = emission('machine_lamps', (0.02, 0.70, 0.95), 3)
+          
+          
+          def cube(name, loc, scale, mat, bevel=0.0):
+              bpy.ops.mesh.primitive_cube_add(size=1, location=loc)
+              ob = bpy.context.object
+              ob.name = name
+              ob.dimensions = scale
+              bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+              ob.data.materials.append(mat)
+              if bevel:
+                  mod = ob.modifiers.new('softened_edges', 'BEVEL')
+                  mod.width = bevel
+                  mod.segments = 2
+                  ob.modifiers.new('weighted_normals', 'WEIGHTED_NORMAL')
+              return ob
+          
+          
+          def cylinder(name, loc, radius, depth, mat, vertices=40):
+              bpy.ops.mesh.primitive_cylinder_add(vertices=vertices, radius=radius, depth=depth, location=loc)
+              ob = bpy.context.object
+              ob.name = name
+              ob.data.materials.append(mat)
+              for p in ob.data.polygons:
+                  p.use_smooth = True
+              return ob
+          
+          
+          def torus(name, loc, major, minor, mat):
+              bpy.ops.mesh.primitive_torus_add(major_radius=major, minor_radius=minor, location=loc,
+                                              major_segments=64, minor_segments=8)
+              ob = bpy.context.object
+              ob.name = name
+              ob.data.materials.append(mat)
+              return ob
+          
+          # Architecture: real 3D, with set dressing; no background still images.
+          cube('flooded corridor', (0, 0, -0.18), (14, 6.2, 0.35), stone, .06)
+          for y in (-2.95, 2.95):
+              cube('colonnade_wall', (0, y, 2.2), (14, .28, 4.5), stone_dark, .08)
+              for x in (-5.3, -3.1, -.9, 1.3, 3.5, 5.7):
+                  cylinder('ancient_pillar', (x, y * .94, 1.8), .27, 3.6, stone, 16)
+                  cube('capital', (x, y * .94, 3.55), (.78, .6, .25), bronze, .04)
+                  cube('low_ambient_light', (x, y * .91, 2.65), (.2, .05, .34), cyan_light, .01)
+          for x in range(-6, 7):
+              cube('floor_inlay', (x, -1.75, .014), (.022, 1.55, .025), bronze)
+          
+          # Rotating industrial turbine on far wall; visible depth and changing silhouette.
+          for i, x in enumerate((-4.9, -2.7)):
+              hub = cylinder('turbine_hub', (x, 2.54, 2.05), .27, .4, bronze)
+              hub.rotation_euler.x = math.pi/2
+              for k in range(8):
+                  ang = k * math.tau / 8
+                  blade = cube('rotating_turbine_blade', (x, 2.3, 2.05), (1.25, .13, .18), bronze, .035)
+                  blade.parent = hub
+                  blade.location = (math.cos(ang)*.67, 0, math.sin(ang)*.67)
+                  blade.rotation_euler.y = -ang
+              for frame in (1, FRAMES):
+                  hub.rotation_euler.y = (frame - 1) * .18 * (1 if i == 0 else -1)
+                  hub.keyframe_insert(data_path='rotation_euler', frame=frame)
+          
+          # Lift is a genuine 3D cylindrical portal with sliding doors.
+          lift_x = 4.05
+          cylinder('lift_platform', (lift_x, 0, .06), 1.06, .15, bronze)
+          for z in (.25, 3.5):
+              torus('lift_rim', (lift_x, 0, z), .98, .07, bronze)
+          for angle in range(0, 360, 45):
+              theta = math.radians(angle)
+              cylinder('lift_support', (lift_x + .93*math.cos(theta), .93*math.sin(theta), 1.85), .05, 3.45, bronze, 12)
+          for sign in (-1, 1):
+              door = cube('sliding_lift_door', (lift_x + sign*.38, -0.77, 1.74), (.73, .12, 2.9), stone_dark, .06)
+              door.keyframe_insert(data_path='location', frame=1)
+              door.keyframe_insert(data_path='location', frame=int(FPS*2.6))
+              door.location.x += sign * .75
+              door.keyframe_insert(data_path='location', frame=int(FPS*3.55))
+              door.keyframe_insert(data_path='location', frame=FRAMES)
+          for p in range(12):
+              angle = math.tau*p/12
+              cyl = cylinder('lift_lamp', (lift_x + .89*math.cos(angle), .89*math.sin(angle), 3.4), .055, .2, gold_light, 10)
+          
+          # Downloaded real rigged sample: confirm its skin and animation are present.
+          model_path = os.path.join(ROOT, 'assets', 'CesiumMan.glb')
+          if not os.path.isfile(model_path):
+              raise RuntimeError('Missing GLB model: ' + model_path)
+          pre = set(bpy.data.objects)
+          bpy.ops.import_scene.gltf(filepath=model_path)
+          imported = [o for o in bpy.data.objects if o not in pre]
+          armatures = [o for o in imported if o.type == 'ARMATURE']
+          if not armatures:
+              raise RuntimeError('Model imported without an armature: not a valid motion test')
+          animated = [o for o in imported if o.animation_data and
+                      (o.animation_data.action or any(len(tr.strips) for tr in o.animation_data.nla_tracks))]
+          if not animated:
+              raise RuntimeError('Model has no animation tracks: refusing to fake motion')
+          
+          # Top-level glTF nodes all move together, preserving original skeletal animation.
+          actor = bpy.data.objects.new('rigged_actor_translation', None)
+          bpy.context.collection.objects.link(actor)
+          for obj in imported:
+              if obj.parent is None:
+                  world = obj.matrix_world.copy()
+                  obj.parent = actor
+                  obj.matrix_world = world
+          bpy.context.view_layer.update()
+          mesh_objs = [o for o in imported if o.type == 'MESH']
+          if not mesh_objs:
+              raise RuntimeError('Model has no mesh')
+          bounds = [o.matrix_world @ Vector(c) for o in mesh_objs for c in o.bound_box]
+          low = Vector(tuple(min(v[j] for v in bounds) for j in range(3)))
+          high = Vector(tuple(max(v[j] for v in bounds) for j in range(3)))
+          height = high.z - low.z
+          if height < .01:
+              raise RuntimeError('Invalid character dimensions')
+          actor.scale = (1.9/height,)*3
+          actor.rotation_euler.z = math.radians(-10)
+          actor.location = (-3.8, -.5, -.04 - low.z * actor.scale.z)
+          actor.keyframe_insert(data_path='location', frame=1)
+          actor.location.x = 2.7
+          actor.keyframe_insert(data_path='location', frame=FRAMES)
+          # Stretch the imported NLA animation in time so the gait reads as faster running.
+          for obj in animated:
+              for track in obj.animation_data.nla_tracks:
+                  for strip in track.strips:
+                      strip.scale = max(.55, strip.scale * .75)
+          
+          # Animated mesh surface, modified on EVERY actual frame. An advancing flood is
+          # not a scaled still photograph. The front rises as it catches the character.
+          nx, ny = 34, 18
+          verts = [((i/(nx-1))*14-7, (j/(ny-1))*6-3, -.4) for i in range(nx) for j in range(ny)]
+          faces = [(i*ny+j, (i+1)*ny+j, (i+1)*ny+j+1, i*ny+j+1)
+                   for i in range(nx-1) for j in range(ny-1)]
+          mesh = bpy.data.meshes.new('animated_wave_surface_mesh')
+          mesh.from_pydata(verts, [], faces)
+          mesh.update()
+          flood = bpy.data.objects.new('flood_mesh_frame_deformation', mesh)
+          bpy.context.collection.objects.link(flood)
+          flood.data.materials.append(water_mat)
+          for poly in mesh.polygons:
+              poly.use_smooth = True
+          
+          foam = []
+          for k in range(7):
+              ob = cube('crest_foam_stripe', (-4, -2.5 + k*.8, .3), (.10, .65, .12), foam_mat, .03)
+              foam.append(ob)
+          
+          @persistent
+          def advance_flood(sc):
+              t = (sc.frame_current - 1) / max(1, FRAMES - 1)
+              front = -5.7 + 5.0*t
+              for vertex in mesh.vertices:
+                  x, y = vertex.co.x, vertex.co.y
+                  below = 1/(1 + math.exp(max(-15, min(15, (x - front)*5.5))))
+                  flow = .18*math.sin(3.6*x + 4.7*t + 1.2*y)
+                  swell = 1.15 * math.exp(-((x-front)/.43)**2)
+                  vertex.co.z = -1.0 + below*(1.20 + flow + swell)
+              mesh.update()
+              for k, ob in enumerate(foam):
+                  ob.location.x = front + .10*math.sin(5*t+k)
+                  ob.location.z = .42 + .65*math.sin(2.2*t + k/9)**2
+                  ob.rotation_euler.z = .11*math.sin(6*t+k)
+          
+          bpy.app.handlers.frame_change_pre.clear()
+          bpy.app.handlers.frame_change_pre.append(advance_flood)
+          
+          # Animated tracking camera; stable changing perspective.
+          bpy.ops.object.camera_add(location=(2.2, -10.3, 3.8))
+          cam = bpy.context.object
+          cam.name = 'tracking_cinematic_camera'
+          scene.camera = cam
+          cam.data.type = 'PERSP'
+          cam.data.lens = 35
+          for frame, cx, targetx in ((1,-.3,-2.0), (int(FPS*2.5),1.3,0.2), (FRAMES,2.8,2.15)):
+              cam.location = (cx, -10.0, 4.0)
+              direction = Vector((targetx, 0, 1.35)) - cam.location
+              cam.rotation_euler = direction.to_track_quat('-Z','Y').to_euler()
+              cam.keyframe_insert(data_path='location', frame=frame)
+              cam.keyframe_insert(data_path='rotation_euler', frame=frame)
+          
+          # Lighting: Cyan flood fill + warm lift contrast.
+          def light(name, loc, color, power, shape='AREA', size=5):
+              data = bpy.data.lights.new(name, shape)
+              data.energy = power
+              data.color = color
+              if shape == 'AREA': data.shape, data.size = 'DISK', size
+              ob = bpy.data.objects.new(name, data)
+              bpy.context.collection.objects.link(ob)
+              ob.location = loc
+              return ob
+          light('main_cool_softbox', (-1,-3,6), (.42,.80,1), 1100, size=7)
+          light('warm_lift_light', (4,-2,4), (1,.65,.25), 700, size=3)
+          light('cyan_rim', (0,2,4), (.1,.8,1), 850, size=5)
+          
+          os.makedirs(os.path.join(ROOT,'frames'),exist_ok=True)
+          os.makedirs(os.path.join(ROOT,'output'),exist_ok=True)
+          scene.frame_set(1)
+          print('ANIMATION_QA: armatures=%d animated_objects=%d scene_frames=%d quality=%s' %
+                (len(armatures),len(animated),FRAMES,QUALITY),flush=True)
+          bpy.ops.wm.save_as_mainfile(filepath=os.path.join(ROOT,'output','ToonTangent_SmokeTest.blend'))
+          bpy.ops.render.render(animation=True)
+          print('RENDER_COMPLETE',flush=True)
+          PYTHON_SCENE
+
+      - name: Render 5 seconds of actual skeletal and environmental motion
+        shell: bash
+        env:
+          TT_QUALITY: ${{ inputs.quality }}
+        run: |
+          blender --background --factory-startup --python scene.py
+
+      - name: Encode and check complete MP4
+        shell: bash
+        env:
+          TT_QUALITY: ${{ inputs.quality }}
+        run: |
+          if [ "$TT_QUALITY" = "standard" ]; then FPS=30; else FPS=24; fi
+          ffmpeg -hide_banner -loglevel error -y \
+            -framerate "$FPS" -start_number 1 \
+            -i 'frames/frame_%04d.png' \
+            -c:v libx264 -crf 23 -preset medium \
+            -pix_fmt yuv420p -movflags +faststart \
+            output/ToonTangent_5s_Cloud_Motion_Test.mp4
+          test -s output/ToonTangent_5s_Cloud_Motion_Test.mp4
+          frames=$(ffprobe -v error -select_streams v:0 -count_frames \
+            -show_entries stream=nb_read_frames -of default=noprint_wrappers=1:nokey=1 \
+            output/ToonTangent_5s_Cloud_Motion_Test.mp4)
+          expected=$((5*FPS))
+          echo "Decoded frames: $frames / $expected"
+          test "$frames" -eq "$expected"
+          cat > output/READ_ME_FIRST.txt <<'TEXT'
+          ToonTangent cloud renderer — five-second technical proof only.
+          This is not the final Max character or a publishable Episode 04 clip.
+          Temporary animated actor: CesiumMan, © Cesium, CC-BY 4.0 with
+          trademark limitations. Source:
+          https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CesiumMan
+          Credits must accompany any reuse of this temporary asset.
+          Goal: verify real rigged animation, changing 3D flood geometry, moving
+          machinery, tracking camera and working cloud-based MP4 delivery.
+          TEXT
+
+      - name: Make review video available from the Actions run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToonTangent-5s-motion-test
+          path: |
+            output/ToonTangent_5s_Cloud_Motion_Test.mp4
+            output/ToonTangent_SmokeTest.blend
+            output/READ_ME_FIRST.txt
+          if-no-files-found: error
+          retention-days: 7
