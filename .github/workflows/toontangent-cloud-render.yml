@@ -311,15 +311,17 @@ jobs:
           print('RENDER_COMPLETE',flush=True)
           PYTHON_SCENE
 
+    
       - name: Render 5 seconds of actual skeletal and environmental motion
         shell: bash
         env:
           TT_QUALITY: ${{ inputs.quality }}
         run: |
           blender --background --factory-startup --python-exit-code 1 --python scene.py
-echo "Checking rendered frames..."
-ls -lah frames/
-test -f frames/frame_0001.png
+          echo "Checking rendered frames..."
+          ls -lah frames/
+          test -f frames/frame_0001.png
+
 
       - name: Encode and check complete MP4
         shell: bash
