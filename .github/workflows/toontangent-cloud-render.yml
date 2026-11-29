@@ -27,7 +27,8 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg libgl1-mesa-dri
+          sudo apt-get install -y blender ffmpeg libgl1-mesa-dri python3-numpy
+          blender --background --python-exit-code 1 --python-expr "import numpy; print('NumPy OK:', numpy.__version__)"
           blender --version | head -n 2
 
       - name: Download CC-BY rigged sample actor (temporary, not Max)
